@@ -30,7 +30,7 @@ static const char* PROJECT_NAME = "Meshtastic Bridge BLE-TCP";
 static const char* PROJECT_SLUG = "meshtastic-bridge-ble-tcp";  // hostname, AP, MQTT base topic
 static const char* LEGACY_SLUG = "meshtastic-ble-bridge";       // pre-1.3.2 default, migrated on boot
 
-static const char* FW_VERSION = "1.3.5";
+static const char* FW_VERSION = "1.3.6";
 static const char* AP_PASSWORD = "meshtastic";  // setup network, min 8 chars (WPA2)
 
 // Meshtastic GATT UUIDs
@@ -48,6 +48,8 @@ static constexpr uint32_t BLE_RETRY_MIN_MS = 5000;
 static constexpr uint32_t BLE_RETRY_MAX_MS = 60000;
 static constexpr uint32_t POLL_FALLBACK_MS = 2000;   // safety net if a notify is missed
 static constexpr uint32_t WIFI_AP_FALLBACK_MS = 30000;
+static constexpr uint32_t WIFI_RETRY_MS = 30000;          // the core gives up after some failures (auth, AP not found...)
+static constexpr uint32_t WIFI_RETRY_AP_BUSY_MS = 120000; // slower while a phone is on the setup AP (retries hop channels)
 static constexpr uint8_t MAX_WRITE_FAILURES = 3;
 static constexpr size_t MAX_CLIENTS = 4;
 static constexpr uint32_t CONFIG_TIMEOUT_MS = 30000;  // max time one client may own the config stream
@@ -216,6 +218,9 @@ static String deviceName() {
   return cfg.hostname == defaultHostname() ? String(PROJECT_NAME) + " " + chipSuffix : cfg.hostname;
 }
 static uint32_t wifiDownSince = 0;
+static uint32_t wifiRetryAt = 0;
+static volatile uint8_t wifiReason = 0;  // last disconnect reason, set by the Wi-Fi event task, logged from loop()
+static uint8_t wifiLoggedReason = 0;
 static uint32_t restartAt = 0;
 static bool otaRejected = false;
 static bool bridgeConfigPending = false;  // bridge wants its own config stream from the node
@@ -998,11 +1003,31 @@ static void manageWifi() {
   if (WiFi.status() == WL_CONNECTED) {
     if (wifiDownSince) logf("[WiFi] connected, IP %s", WiFi.localIP().toString().c_str());
     wifiDownSince = 0;
+    wifiRetryAt = 0;
+    wifiReason = wifiLoggedReason = 0;
     if (apActive && WiFi.softAPgetStationNum() == 0) stopAp();
     return;
   }
   if (!wifiDownSince) wifiDownSince = millis();
   if (!apActive && millis() - wifiDownSince > WIFI_AP_FALLBACK_MS) startAp();
+
+  // Log why it is down, once per reason
+  uint8_t reason = wifiReason;
+  if (reason && reason != wifiLoggedReason) {
+    wifiLoggedReason = reason;
+    logf("[WiFi] not connected: %s (%u)", WiFi.STA.disconnectReasonName((wifi_err_reason_t)reason), reason);
+  }
+
+  // Keep trying the saved network: after e.g. a power cut the router may come up after the bridge
+  uint32_t every = apActive && WiFi.softAPgetStationNum() ? WIFI_RETRY_AP_BUSY_MS : WIFI_RETRY_MS;
+  if (cfg.wifiSsid.isEmpty() || WiFi.scanComplete() == WIFI_SCAN_RUNNING) return;
+  if (!wifiRetryAt) wifiRetryAt = millis();
+  if (millis() - wifiRetryAt < every) return;
+  wifiRetryAt = millis();
+  static uint16_t retries = 0;
+  if (retries++ % 10 == 0) logf("[WiFi] retrying '%s'", cfg.wifiSsid.c_str());  // every ~5 min, not every attempt
+  WiFi.disconnect(false, false);  // keep the saved config, just restart the attempt
+  WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
 }
 
 // ---------- MQTT + Home Assistant discovery ----------
@@ -1720,7 +1745,16 @@ static void setupWeb() {
   web.onNotFound([]() {
     // Captive portal: send phones/laptops on the setup AP to the config page
     if (apActive) {
-      web.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
+      String url = "http://" + WiFi.softAPIP().toString() + "/";
+      if (!cfg.webPass.isEmpty()) {
+        // The phone's sign-in window can't show the password prompt: point to the browser instead
+        web.send(200, "text/html; charset=utf-8",
+                 "<meta name=viewport content='width=device-width'><p style='font:16px sans-serif;margin:24px'>"
+                 "Open <b>" + url + "</b> in the browser (Chrome, Safari...) to sign in.<br><br>"
+                 "Abre <b>" + url + "</b> no browser (Chrome, Safari...) para iniciar sessão.</p>");
+        return;
+      }
+      web.sendHeader("Location", url);
       web.send(302, "text/plain", "");
     } else {
       web.send(404, "text/plain", "Not found");
@@ -1752,6 +1786,10 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(true);  // required for WiFi + BLE coexistence
   WiFi.setAutoReconnect(true);
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    uint8_t r = info.wifi_sta_disconnected.reason;
+    if (r != WIFI_REASON_ASSOC_LEAVE) wifiReason = r ? r : WIFI_REASON_UNSPECIFIED;  // ASSOC_LEAVE = our own retry
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
   if (cfg.wifiSsid.isEmpty()) {
     startAp();
