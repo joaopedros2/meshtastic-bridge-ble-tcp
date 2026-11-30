@@ -1,5 +1,7 @@
 # Meshtastic Bridge BLE-TCP
 
+![Nó Meshtastic → ponte BLE-TCP → rede de casa → VPN opcional → telemóvel](docs/banner.jpg)
+
 [English](README.md) · **Português (PT)**
 
 Firmware para ESP32 que torna um **nó Meshtastic só com Bluetooth** acessível pela tua rede.
