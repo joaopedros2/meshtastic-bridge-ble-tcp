@@ -1,5 +1,7 @@
 # Meshtastic Bridge BLE-TCP
 
+![Meshtastic node → BLE-TCP bridge → home network → optional VPN → phone](docs/banner.jpg)
+
 **English** · [Português (PT)](README.pt-PT.md)
 
 ESP32 firmware that makes a **Bluetooth-only Meshtastic node** reachable over your network.
